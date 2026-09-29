@@ -1,0 +1,11 @@
+python-dotenv
+pydantic
+requests
+wikipedia
+langchain
+langchain-core
+langchain-openai
+langchain-community
+langchain-mcp-adapters
+langgraph
+langchain-ollama

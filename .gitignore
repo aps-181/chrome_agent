@@ -1,0 +1,6 @@
+.env
+.venv/
+.playwright-mcp/
+__pycache__/
+*.pyc
+sandbox/

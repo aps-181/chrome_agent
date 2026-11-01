@@ -71,7 +71,8 @@ class GoogleAgent:
         self.todos = []
         self.approval_logger = ApprovalLogger(log_file=approval_log_file) if log_approvals else None
         self.risky_action_middleware = RiskyActionMiddleware(
-            approval_handler=approval_handler, approval_logger=self.approval_logger)
+            approval_handler=approval_handler, approval_logger=self.approval_logger,
+            policy=os.environ.get("APPROVAL_POLICY", "balanced").strip().lower())
 
     async def setup(self):
         # Validate model configuration before starting any MCP subprocesses.

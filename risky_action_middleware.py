@@ -8,8 +8,10 @@ avoid re-prompting for identical actions.
 import asyncio
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Optional, Dict, Any, Awaitable, Callable
+from urllib.parse import urlsplit
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 
@@ -58,7 +60,8 @@ class RiskClassifier:
     }
 
     @staticmethod
-    def classify(tool_name: str, tool_input: Dict[str, Any]) -> tuple[str, Optional[str]]:
+    def classify(tool_name: str, tool_input: Dict[str, Any],
+                 policy: str = "balanced") -> tuple[str, Optional[str]]:
         """
         Classify a tool call as 'safe', 'risky', or 'conditional'.
 
@@ -83,6 +86,42 @@ class RiskClassifier:
         } or tool_name in RiskClassifier.SAFE_TOOLS:
             return "safe", None
 
+        if policy == "balanced" and (
+            tool_name.startswith(("browser_", "playwright_"))
+        ):
+            if name in {"navigate_back", "wait_for"}:
+                return "safe", None
+            if name == "navigate":
+                try:
+                    url = urlsplit(str(tool_input.get("url", "")))
+                except ValueError:
+                    url = None
+                if url and url.scheme in {"http", "https"} and url.hostname:
+                    # Avoid obvious state-changing links, credential-bearing URLs,
+                    # downloads and custom/local schemes. This is a UX heuristic,
+                    # not a semantic guarantee about the destination server.
+                    if not url.username and not url.password and not re.search(
+                        r"delete|logout|signout|unsubscribe|checkout|purchase|payment|"
+                        r"confirm|submit|download|authorize|oauth|transfer|execute",
+                        tool_input["url"], re.IGNORECASE,
+                    ):
+                        return "safe", None
+            if name == "tabs" and tool_input.get("action") == "list":
+                return "safe", None
+            if name == "click":
+                # Exact descriptive labels only: never infer safety from an opaque
+                # DOM ref or selector, and never allow generic OK/Confirm buttons.
+                label = str(tool_input.get("element", "")).strip().casefold()
+                if label in {
+                    "next page", "previous page", "next month", "previous month",
+                    "next month button", "previous month button", "calendar button",
+                    "open calendar", "departure date", "return date",
+                    "reject optional cookies", "reject all cookies",
+                    "reject all cookies button", "decline optional cookies",
+                    "close cookie banner",
+                } and tool_input.get("button", "left") == "left" and not tool_input.get("doubleClick"):
+                    return "safe", None
+
         if tool_name in RiskClassifier.RISKY_TOOLS:
             # Additional context for specific risky tools
             if tool_name == "filesystem_write_file" or tool_name == "filesystem_edit_text_file":
@@ -102,9 +141,9 @@ class RiskClassifier:
         return "risky", f"Operation may change files or browser state: {tool_name}"
 
     @staticmethod
-    def is_risky(tool_name: str, tool_input: Dict[str, Any]) -> bool:
+    def is_risky(tool_name: str, tool_input: Dict[str, Any], policy: str = "balanced") -> bool:
         """Quick check: is this tool call risky?"""
-        classification, _ = RiskClassifier.classify(tool_name, tool_input)
+        classification, _ = RiskClassifier.classify(tool_name, tool_input, policy)
         return classification in ("risky", "conditional")
 
 
@@ -178,12 +217,16 @@ class RiskyActionMiddleware(AgentMiddleware):
     """
 
     def __init__(self, allow_high_confidence: bool = False, confidence_threshold: int = 85,
-                 approval_handler: Optional[ApprovalHandler] = None, approval_logger=None):
+                 approval_handler: Optional[ApprovalHandler] = None, approval_logger=None,
+                 policy: str = "balanced"):
         """
         Args:
             allow_high_confidence: If True, skip approval for high-confidence actions
             confidence_threshold: Minimum confidence (0-100) to skip approval (only if allow_high_confidence=True)
         """
+        if policy not in {"balanced", "strict"}:
+            raise ValueError("Approval policy must be 'balanced' or 'strict'.")
+        self.policy = policy
         self.allow_high_confidence = allow_high_confidence
         self.confidence_threshold = confidence_threshold
         self.approval_handler = approval_handler
@@ -216,7 +259,7 @@ class RiskyActionMiddleware(AgentMiddleware):
         request.tool_call["args"] = tool_input
 
         # Check if this is a risky operation
-        if not RiskClassifier.is_risky(tool_name, tool_input):
+        if not RiskClassifier.is_risky(tool_name, tool_input, self.policy):
             # Safe operation, proceed normally
             return await handler(request)
 
@@ -233,7 +276,7 @@ class RiskyActionMiddleware(AgentMiddleware):
         action_id = self._generate_action_id(tool_name, tool_input)
 
         if self.approval_handler:
-            _, reason = RiskClassifier.classify(tool_name, tool_input)
+            _, reason = RiskClassifier.classify(tool_name, tool_input, self.policy)
             approval = ApprovalRequest(action_id, tool_name, dict(tool_input), reason or tool_name)
             # Serialize approval prompts for parallel model tool calls.
             async with self._approval_lock:
@@ -269,7 +312,7 @@ class RiskyActionMiddleware(AgentMiddleware):
             return await handler(request)
 
         # Block execution and request approval
-        classification, reason = RiskClassifier.classify(tool_name, tool_input)
+        classification, reason = RiskClassifier.classify(tool_name, tool_input, self.policy)
         return ApprovalRequiredMessage(
             action_id=action_id,
             tool_name=tool_name,

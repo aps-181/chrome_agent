@@ -31,9 +31,9 @@ and exact arguments **before executing that call**:
 - Enter `a` or `approve` to execute this invocation once.
 - Enter `r`, `reject`, or just Enter to block it; optionally explain why.
 - Rejection is sent to the worker so it can find a safe alternative or ask for guidance.
-- Read-only tools do not prompt; unknown tools require approval, including browser
-    navigation and arbitrary browser code execution. Review arguments carefully,
-    since they may contain sensitive form data.
+- Read-only tools and routine browsing do not prompt under the default balanced
+    policy. Unknown tools and arbitrary browser code still require approval.
+    Review arguments carefully, since they may contain sensitive form data.
 
 Commands: `/help` shows help; `/new` closes the browser and starts a fresh
 conversation on the next task; `/exit` quits. Ctrl+C or end-of-input exits.
@@ -46,6 +46,24 @@ execution outcomes. Without that flag, events are kept in memory for the session
 
 The interface uses the existing dependencies; no UI framework is required.
 This is a terminal interface, not a graphical popup window.
+
+### Fewer interruptions: approval policy
+
+`APPROVAL_POLICY=balanced` is the default. Ordinary HTTP(S) navigation, going back,
+waiting for page content, listing tabs, and narrowly allowlisted clicks (previous/
+next page or month, opening a calendar, rejecting optional cookies) run automatically.
+Click exemptions require an exact descriptive `element` label; opaque refs alone
+never qualify. Typing, form filling, generic buttons, submissions, purchases,
+file changes, arbitrary browser code, and unknown operations still prompt.
+
+Set `APPROVAL_POLICY=strict` in your local dotenv configuration to restore prompts
+for browser mutations, including navigation. Restart the chat after changing it.
+Both modes retain one-time approvals for gated operations, without confidence bypass.
+
+Balanced classification is a heuristic, not a security boundary: descriptive labels
+are supplied by the model, and even a normal URL or navigation control can change
+server state. Obvious mutation URLs, embedded credentials, local/custom schemes,
+and generic confirmation buttons are not exempt. Use strict mode for sensitive tasks.
 
 ### OpenRouter model
 

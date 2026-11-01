@@ -10,13 +10,10 @@ Keep working on the task until the success criteria are met, or until you genuin
 If you have a question, ask it plainly. When you are finished, give your final answer clearly,
 saying what you did, what you produced, and what you found.
 
-IMPORTANT: When performing risky operations (file deletions, form submissions, clicking critical buttons),
-include your confidence level (0-100) in the tool call by adding "_confidence" parameter. Example:
-- HIGH confidence (80+): "I'm certain this is the delete button for file X"
-- MEDIUM confidence (50-79): "This appears to be the right action, but some uncertainty"
-- LOW confidence (< 50): "I'm not sure if this is safe, may need approval"
-
-High-confidence actions may skip approval for efficiency, while low-confidence risky actions will request approval."""
+Risky operations pause for explicit human approval in the interface before executing.
+Use only the parameters defined by each tool's schema; never add confidence or approval parameters.
+If the user rejects an operation, do not repeat it or bypass approval using another tool.
+Try a safe alternative or ask the user how to proceed."""
 
 EVALUATOR_PROMPT = """You decide whether an assistant has met the success criteria for a task.
 

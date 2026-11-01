@@ -5,7 +5,6 @@ from typing import Optional
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, Field
-from langchain_ollama import ChatOllama
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -16,9 +15,11 @@ from langchain.agents.middleware import (
 from langchain_core.messages import ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 
-from google_agent_tools import get_all_tools
+from model_config import create_openrouter_model
 from prompts import EVALUATOR_PROMPT, WORKER_PROMPT
-from risky_action_middleware import RiskyActionMiddleware, ApprovalRequiredMessage, ApprovalRejectedMessage
+from risky_action_middleware import (
+    RiskyActionMiddleware, ApprovalRequiredMessage, ApprovalRejectedMessage, ApprovalHandler,
+)
 from audit_logger import ApprovalLogger
 
 load_dotenv(override=True)
@@ -51,7 +52,8 @@ class TolerateToolErrors(AgentMiddleware):
 
 
 class GoogleAgent:
-    def __init__(self, log_approvals: bool = True, approval_log_file: Optional[str] = None):
+    def __init__(self, log_approvals: bool = True, approval_log_file: Optional[str] = None,
+                 approval_handler: Optional[ApprovalHandler] = None):
         """
         Args:
             log_approvals: Whether to log approval events
@@ -67,14 +69,24 @@ class GoogleAgent:
         self.success_criteria = ""
         self.attempts = 0
         self.todos = []
-        self.risky_action_middleware = RiskyActionMiddleware()
         self.approval_logger = ApprovalLogger(log_file=approval_log_file) if log_approvals else None
+        self.risky_action_middleware = RiskyActionMiddleware(
+            approval_handler=approval_handler, approval_logger=self.approval_logger)
 
     async def setup(self):
+        # Validate model configuration before starting any MCP subprocesses.
+        worker_model = create_openrouter_model()
+        evaluator_model = create_openrouter_model(evaluator=True)
+        # Use a tool schema rather than JSON-schema response_format: the selected
+        # model supports tools, but not every free provider supports response_format.
+        self.evaluator = evaluator_model.with_structured_output(
+            EvaluatorOutput, method="function_calling")
+        from google_agent_tools import get_all_tools
+
         os.makedirs(SANDBOX, exist_ok=True)
         self.tools, self.sessions = await get_all_tools(SANDBOX)
         self.worker = create_agent(
-            model="ollama:gemma4:latest",
+            model=worker_model,
             tools=self.tools,
             system_prompt=f"{WORKER_PROMPT}\nToday is {datetime.now():%A %d %B %Y}.",
             middleware=[
@@ -87,7 +99,6 @@ class GoogleAgent:
             ],
             checkpointer=self.memory,
         )
-        self.evaluator = ChatOllama(model="gemma4:latest").with_structured_output(EvaluatorOutput)
 
     async def evaluate(
         self, message: str, success_criteria: str, last_reply: str, tools_used: list[str]
@@ -249,3 +260,8 @@ class GoogleAgent:
         """Shut down the MCP servers; the browser window closes."""
         if self.sessions:
             self.sessions.stop()
+
+    async def aclose(self):
+        """Wait for MCP sessions to close before the event loop shuts down."""
+        if self.sessions:
+            await self.sessions.aclose()

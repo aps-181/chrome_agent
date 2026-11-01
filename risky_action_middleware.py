@@ -5,11 +5,30 @@ requires human approval before execution. Maintains session-level approval cache
 avoid re-prompting for identical actions.
 """
 
+import asyncio
 import hashlib
 import json
-from typing import Optional, Dict, Any
+from dataclasses import dataclass
+from typing import Optional, Dict, Any, Awaitable, Callable
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    action_id: str
+    tool_name: str
+    tool_input: Dict[str, Any]
+    reason: str
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    approved: bool
+    reason: str = ""
+
+
+ApprovalHandler = Callable[[ApprovalRequest], Awaitable[ApprovalDecision]]
 
 
 class RiskClassifier:
@@ -47,7 +66,21 @@ class RiskClassifier:
             (classification, reason) - classification is 'safe', 'risky', or 'conditional'
                                        reason is a human-readable explanation
         """
-        if tool_name in RiskClassifier.SAFE_TOOLS:
+        # MCP names vary with server prefixing; current Playwright uses browser_*.
+        name = tool_name
+        for prefix in ("filesystem_", "playwright_"):
+            if name.startswith(prefix):
+                name = name[len(prefix):]
+                break
+        if name.startswith("browser_"):
+            name = name[len("browser_"):]
+        if name in {
+            "read_file", "read_text_file", "read_multiple_files", "read_media_file",
+            "list_directory", "list_directory_with_sizes", "directory_tree",
+            "search_files", "get_file_info", "list_allowed_directories",
+            "snapshot", "get_page_state", "page_screenshot", "take_screenshot",
+            "console_messages", "network_requests", "write_todos",
+        } or tool_name in RiskClassifier.SAFE_TOOLS:
             return "safe", None
 
         if tool_name in RiskClassifier.RISKY_TOOLS:
@@ -65,8 +98,8 @@ class RiskClassifier:
 
             return "risky", f"Potentially dangerous operation: {tool_name}"
 
-        # Unknown tools default to safe (conservative approach)
-        return "safe", None
+        # Newly added MCP tools must not bypass approval.
+        return "risky", f"Operation may change files or browser state: {tool_name}"
 
     @staticmethod
     def is_risky(tool_name: str, tool_input: Dict[str, Any]) -> bool:
@@ -78,6 +111,11 @@ class RiskClassifier:
 class ApprovalRequiredMessage(ToolMessage):
     """A special ToolMessage that signals approval is needed before proceeding."""
 
+    action_id: str
+    tool_name: str
+    tool_input: Dict[str, Any]
+    reason: str
+
     def __init__(
         self,
         action_id: str,
@@ -85,12 +123,8 @@ class ApprovalRequiredMessage(ToolMessage):
         tool_input: Dict[str, Any],
         reason: str,
         tool_call_id: str,
+        **kwargs,
     ):
-        self.action_id = action_id
-        self.tool_name = tool_name
-        self.tool_input = tool_input
-        self.reason = reason
-
         content = (
             f"🔒 APPROVAL REQUIRED\n\n"
             f"Action: {tool_name}\n"
@@ -101,11 +135,17 @@ class ApprovalRequiredMessage(ToolMessage):
             f"If approved, the operation will be retried."
         )
 
-        super().__init__(content=content, tool_call_id=tool_call_id)
+        super().__init__(content=kwargs.pop("content", content), tool_call_id=tool_call_id,
+                 action_id=action_id, tool_name=tool_name,
+                 tool_input=tool_input, reason=reason, **kwargs)
 
 
 class ApprovalRejectedMessage(ToolMessage):
     """A special ToolMessage that signals the user rejected an action."""
+
+    action_id: str
+    tool_name: str
+    reason: Optional[str] = None
 
     def __init__(
         self,
@@ -113,11 +153,8 @@ class ApprovalRejectedMessage(ToolMessage):
         tool_name: str,
         reason: Optional[str],
         tool_call_id: str,
+        **kwargs,
     ):
-        self.action_id = action_id
-        self.tool_name = tool_name
-        self.reason = reason
-
         content = (
             f"❌ APPROVAL REJECTED\n\n"
             f"Action: {tool_name}\n"
@@ -126,7 +163,8 @@ class ApprovalRejectedMessage(ToolMessage):
             f"Please try an alternative approach or ask the user for guidance."
         )
 
-        super().__init__(content=content, tool_call_id=tool_call_id)
+        super().__init__(content=kwargs.pop("content", content), tool_call_id=tool_call_id,
+                 action_id=action_id, tool_name=tool_name, reason=reason, **kwargs)
 
 
 class RiskyActionMiddleware(AgentMiddleware):
@@ -139,7 +177,8 @@ class RiskyActionMiddleware(AgentMiddleware):
         # agent.run_turn(..., approval_context={"approved_ids": ["action-hash-1", "action-hash-2"]})
     """
 
-    def __init__(self, allow_high_confidence: bool = True, confidence_threshold: int = 85):
+    def __init__(self, allow_high_confidence: bool = False, confidence_threshold: int = 85,
+                 approval_handler: Optional[ApprovalHandler] = None, approval_logger=None):
         """
         Args:
             allow_high_confidence: If True, skip approval for high-confidence actions
@@ -147,12 +186,15 @@ class RiskyActionMiddleware(AgentMiddleware):
         """
         self.allow_high_confidence = allow_high_confidence
         self.confidence_threshold = confidence_threshold
+        self.approval_handler = approval_handler
+        self.approval_logger = approval_logger
+        self._approval_lock = asyncio.Lock()
         # Session-level approval cache: approved action hashes that have been authorized by user
         self.approved_ids: set[str] = set()
 
     def set_approved_ids(self, approved_ids: list[str]):
         """Set the list of approved action IDs (called from agent when user provides approval)."""
-        self.approved_ids = set(approved_ids)
+        self.approved_ids.update(approved_ids)
 
     @staticmethod
     def _generate_action_id(tool_name: str, tool_input: Dict[str, Any]) -> str:
@@ -169,7 +211,9 @@ class RiskyActionMiddleware(AgentMiddleware):
         """Intercept tool calls and check for risky operations."""
         tool_call = request.tool_call
         tool_name = tool_call.get("name", "unknown")
-        tool_input = tool_call.get("args", {})
+        tool_input = {k: v for k, v in tool_call.get("args", {}).items() if k != "_confidence"}
+        confidence = tool_call.get("args", {}).get("_confidence")
+        request.tool_call["args"] = tool_input
 
         # Check if this is a risky operation
         if not RiskClassifier.is_risky(tool_name, tool_input):
@@ -177,9 +221,8 @@ class RiskyActionMiddleware(AgentMiddleware):
             return await handler(request)
 
         # Extract confidence if provided by worker
-        confidence = tool_input.get("_confidence", None)
-        if confidence is not None and self.allow_high_confidence:
-            if confidence >= self.confidence_threshold:
+        if confidence is not None and self.allow_high_confidence and not self.approval_handler:
+            if isinstance(confidence, (int, float)) and confidence >= self.confidence_threshold:
                 # High-confidence risky action, allow it
                 # Remove _confidence from actual tool call
                 clean_input = {k: v for k, v in tool_input.items() if k != "_confidence"}
@@ -188,6 +231,37 @@ class RiskyActionMiddleware(AgentMiddleware):
 
         # Generate deterministic action ID
         action_id = self._generate_action_id(tool_name, tool_input)
+
+        if self.approval_handler:
+            _, reason = RiskClassifier.classify(tool_name, tool_input)
+            approval = ApprovalRequest(action_id, tool_name, dict(tool_input), reason or tool_name)
+            # Serialize approval prompts for parallel model tool calls.
+            async with self._approval_lock:
+                if self.approval_logger:
+                    self.approval_logger.log_approval_request(
+                        action_id, tool_name, tool_input, approval.reason)
+                decision = await self.approval_handler(approval)
+                if self.approval_logger:
+                    self.approval_logger.log_approval_decision(
+                        action_id, decision.approved, decision.reason)
+            if not decision.approved:
+                return ToolMessage(
+                    content=f"User rejected '{tool_name}': {decision.reason or 'Not approved'}. "
+                            "Do not retry unless the user explicitly asks. "
+                            "Try a safe alternative or ask for guidance.",
+                    tool_call_id=tool_call.get("id", "unknown"),
+                )
+            # Approval applies only to this invocation, not future identical calls.
+            try:
+                result = await handler(request)
+            except Exception as error:
+                if self.approval_logger:
+                    self.approval_logger.log_action_outcome(action_id, False, str(error))
+                raise
+            if self.approval_logger:
+                self.approval_logger.log_action_outcome(
+                    action_id, getattr(result, "status", None) != "error")
+            return result
 
         # Check if user has already approved this exact action
         if action_id in self.approved_ids:

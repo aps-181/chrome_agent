@@ -74,6 +74,11 @@ class McpSessions:
     def stop(self):
         self._stop.set()
 
+    async def aclose(self):
+        self.stop()
+        if self._task:
+            await self._task
+
 
 async def get_all_tools(sandbox: str):
     """Return the full tool list (our tools plus the MCP server tools) and the session holder."""

@@ -8,4 +8,3 @@ langchain-openai
 langchain-community
 langchain-mcp-adapters
 langgraph
-langchain-ollama

@@ -4,13 +4,99 @@ A browser automation agent with human-in-the-loop approval for risky operations.
 
 ## Features
 
+- **Terminal Chat**: Describe a task, receive results, and ask follow-up questions in the same conversation
+- **Inline Approval Prompts**: Review the tool and exact arguments, then approve once or reject with a reason
 - **Autonomous Web Browsing**: Navigate websites and extract information using Playwright
 - **Web Search**: Query Google Flights and general web search via Serper API
 - **Sandbox Filesystem**: Safe file operations in an isolated sandbox directory
 - **Human-in-the-Loop Approvals**: Risky operations (file deletions, form submissions, API mutations) require explicit user approval before execution
-- **Confidence-Based Routing**: High-confidence actions skip approval; low-confidence risky actions request approval
+- **Explicit Approval by Default**: Model confidence does not bypass human approval in terminal chat
 - **Audit Trail**: Comprehensive logging of all approval decisions for compliance and accountability
-- **Session Caching**: Intelligent approval caching prevents re-prompting for identical actions within a session
+- **One-Time Terminal Approvals**: Each risky invocation requires a new decision, even for identical actions
+
+## Terminal Quick Start
+
+Use Python 3.10+ and Node.js/npm (for MCP servers). Ollama is no longer required.
+Install the packages from [requirements.txt](requirements.txt) into your Python
+environment. Add `OPENROUTER_API_KEY` and `SERPER_API_KEY` to your local dotenv
+configuration; see [.env.example](.env.example) for the available settings.
+
+Run `uv run app.py` using that environment (or `.venv/bin/python app.py`).
+The terminal asks **What would you like done?** Enter any task in plain language.
+The browser opens on the first task and remains available for follow-ups.
+
+When approval is required, the terminal shows the tool name, reason, action ID,
+and exact arguments **before executing that call**:
+
+- Enter `a` or `approve` to execute this invocation once.
+- Enter `r`, `reject`, or just Enter to block it; optionally explain why.
+- Rejection is sent to the worker so it can find a safe alternative or ask for guidance.
+- Read-only tools do not prompt; unknown tools require approval, including browser
+    navigation and arbitrary browser code execution. Review arguments carefully,
+    since they may contain sensitive form data.
+
+Commands: `/help` shows help; `/new` closes the browser and starts a fresh
+conversation on the next task; `/exit` quits. Ctrl+C or end-of-input exits.
+Completed external actions are not undone by exiting or resetting.
+
+Optional flags: `--criteria "Your definition of done"` sets task success criteria;
+`--audit-log sandbox/approvals.json` persists approval requests, decisions, and
+execution outcomes. Without that flag, events are kept in memory for the session.
+`--help` lists options without starting the agent or requiring an API key.
+
+The interface uses the existing dependencies; no UI framework is required.
+This is a terminal interface, not a graphical popup window.
+
+### OpenRouter model
+
+Both the worker and evaluator default to
+`nvidia/nemotron-3-ultra-550b-a55b:free` from the
+[OpenRouter free-model collection](https://openrouter.ai/collections/free-models).
+OpenRouter describes it as a 550B-total / 55B-active mixture-of-experts model for
+reasoning, planning, and long-running agent workflows, with up to 1M-token context
+and tool calling. Model size and usage ranking alone do not guarantee better
+results on every task.
+
+- Create an API key at [OpenRouter](https://openrouter.ai/settings/keys) and set
+    `OPENROUTER_API_KEY` locally. Do not share or commit it.
+- Optional `OPENROUTER_MODEL` changes the worker and default evaluator.
+- Optional `OPENROUTER_EVALUATOR_MODEL` selects a separate evaluator model.
+- Only IDs ending in `:free`, or `openrouter/free`, are accepted. There is no paid
+    fallback. Choose a model supporting tools; the evaluator uses a tool schema for
+    structured verdicts rather than requiring native JSON-schema output support.
+- `openrouter/free` automatically selects a compatible free model, but model
+    quality and availability may vary between calls.
+
+Free routes have $0 input/output token pricing but are capacity-limited. According
+to [OpenRouter's limits documentation](https://openrouter.ai/docs/api/reference/limits),
+accounts with less than $10 in lifetime credit purchases are limited to 20 requests
+per minute and 50 per day; purchasing at least $10 raises the daily allowance to
+1,000. Every worker, evaluator, and retry request consumes quota, so a multi-step
+task can use many requests. Free models may become unavailable or rate limited;
+the client retries transient errors up to twice and does not switch to paid routes.
+
+**Privacy change:** inference now runs remotely. Conversation text, browser
+snapshots, and tool results sent to the model go through OpenRouter and its serving
+provider. Existing PII middleware is not a guarantee that all sensitive data is
+removed; review provider data policies before using private information.
+
+### Programmatic inline approvals
+
+Pass an async `approval_handler` to `GoogleAgent`. It receives an `ApprovalRequest`
+with `action_id`, `tool_name`, `tool_input`, and `reason`, and returns an
+`ApprovalDecision(approved=True/False, reason="...")`. The middleware pauses the
+original tool invocation until the callback returns, serializes parallel prompts,
+and logs the request, decision, and approved execution outcome. Call
+`await agent.aclose()` when finished to wait for MCP shutdown.
+
+The dictionary-based workflow below is retained for legacy integrations without
+a callback. Terminal chat uses the inline callback instead; it does not require
+copying action IDs or starting another turn to approve a call.
+
+### Tests
+
+Run `.venv/bin/python -m unittest discover -s tests -v`. Tests use fake agents and
+tools; no API credentials, browser, or network is required.
 
 ## Architecture
 
@@ -19,7 +105,7 @@ A browser automation agent with human-in-the-loop approval for risky operations.
 ```
 User Task
     ↓
-Worker Agent (Ollama Gemma4)
+Worker Agent (OpenRouter Nemotron 3 Ultra — free)
     ↓
 Middleware Stack
 ├─ TolerateToolErrors (graceful error recovery)
@@ -112,21 +198,6 @@ history = await agent.run_turn(
 
 Once approved, the middleware allows the action to proceed. For rejected actions, the worker receives feedback and can try alternative approaches.
 
-## Confidence-Based Routing
-
-The worker can optionally provide confidence levels (0-100) for risky actions:
-
-```python
-# High confidence (95) - auto-approves if above threshold (default: 85)
-tool_input = {"path": "/sandbox/temp.log", "_confidence": 95}
-
-# Low confidence (30) - still requires approval
-tool_input = {"path": "/sandbox/temp.log", "_confidence": 30}
-```
-
-**Worker Prompt Guidance**:
-> "When performing risky operations, include your confidence level (0-100) in the tool call by adding `_confidence` parameter. High-confidence actions may skip approval for efficiency, while low-confidence risky actions will request approval."
-
 ## Configuration
 
 ### Create Agent with Approval Logging
@@ -145,7 +216,8 @@ await agent.setup()
 
 ### Middleware Configuration
 
-Adjust approval thresholds:
+Legacy integrations without an inline callback can explicitly opt into confidence
+routing. It is disabled by default and never bypasses terminal approval:
 
 ```python
 from risky_action_middleware import RiskyActionMiddleware
@@ -275,9 +347,10 @@ if __name__ == "__main__":
 
 ### GoogleAgent
 
-#### `__init__(log_approvals=True, approval_log_file=None)`
+#### `__init__(log_approvals=True, approval_log_file=None, approval_handler=None)`
 - **log_approvals** (bool): Enable approval logging
 - **approval_log_file** (str, optional): Path to JSON audit log file
+- **approval_handler** (async callable, optional): Receives an approval request and returns an approval decision before tool execution
 
 #### `async setup()`
 Initialize the agent, tools, and MCP sessions.

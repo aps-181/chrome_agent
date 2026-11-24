@@ -36,6 +36,43 @@ async def read_input(prompt: str) -> str:
         loop.remove_reader(sys.stdin.fileno())
 
 
+async def read_message(voice=None) -> str:
+    if voice is None or not voice.listening_enabled:
+        return await read_input("You > ")
+    typed = asyncio.create_task(read_input("You > "))
+    spoken = asyncio.create_task(voice.listen())
+    try:
+        completed, _ = await asyncio.wait(
+            {typed, spoken}, return_when=asyncio.FIRST_COMPLETED)
+        if typed in completed:
+            return typed.result()
+        try:
+            message = spoken.result()
+        except Exception:
+            voice.listening_enabled = False
+            print("\nVoice input paused. Check microphone access, network and "
+                  "ElevenLabs quota; type your message to continue.")
+            return await typed
+        print(f"\nYou (voice) > {message}")
+        return message
+    finally:
+        for task in (typed, spoken):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(typed, spoken, return_exceptions=True)
+
+
+async def speak_reply(voice, text: str):
+    if voice is None or not voice.speaking_enabled:
+        return
+    try:
+        await voice.speak(text)
+    except Exception:
+        voice.speaking_enabled = False
+        print("\nVoice playback unavailable. Check your output device and ElevenLabs "
+              "configuration; replies will continue as text.")
+
+
 async def request_approval(request: ApprovalRequest) -> ApprovalDecision:
     print("\n" + "=" * 64)
     print("APPROVAL REQUIRED — this tool call has not been executed")
@@ -56,16 +93,18 @@ async def request_approval(request: ApprovalRequest) -> ApprovalDecision:
             return ApprovalDecision(False, "Terminal input closed")
 
 
-async def chat(agent_factory, criteria: str = "", log_file: str = None):
+async def chat(agent_factory, criteria: str = "", log_file: str = None, *, voice=None):
     agent = None
     history = []
-    print("Chrome Agent — What would you like done?")
+    print("Chrome Agent")
     print(HELP)
     print("Risky actions pause here for approval. Ctrl+C exits.\n")
     try:
+        print("Agent > How can I help you?")
+        await speak_reply(voice, "How can I help you?")
         while True:
             try:
-                message = (await read_input("You > ")).strip()
+                message = (await read_message(voice)).strip()
             except EOFError:
                 break
             if not message:
@@ -94,9 +133,15 @@ async def chat(agent_factory, criteria: str = "", log_file: str = None):
                 print("Agent > Working… (approval prompts will appear here)")
                 previous_length = len(history)
                 history = await agent.run_turn(message, criteria, history)
+                reply = None
                 for turn in history[previous_length:]:
                     if turn["role"] == "assistant":
                         print(f"\nAgent > {turn['content']}")
+                        content = turn["content"]
+                        if isinstance(content, str) and not content.startswith("Evaluator:"):
+                            reply = content
+                if reply:
+                    await speak_reply(voice, reply)
                 print()
             except Exception as error:
                 print(f"\nAgent error: {error}")
@@ -106,9 +151,13 @@ async def chat(agent_factory, criteria: str = "", log_file: str = None):
                 agent = None
                 history = []
     finally:
-        if agent:
-            print("Closing browser and agent…")
-            await agent.aclose()
+        try:
+            if agent:
+                print("Closing browser and agent…")
+                await agent.aclose()
+        finally:
+            if voice:
+                await voice.aclose()
     print("Goodbye.")
 
 
@@ -116,15 +165,34 @@ def main():
     parser = argparse.ArgumentParser(description="Chat with Chrome Agent in your terminal.")
     parser.add_argument("--criteria", default="", help="Optional success criteria for tasks")
     parser.add_argument("--audit-log", default=None, help="Optional approval audit JSON path")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--voice", action="store_true", help="Enable speech input and replies")
+    modes.add_argument("--speak", action="store_true", help="Speak replies with typed input only")
+    modes.add_argument("--text-only", action="store_true", help="Disable microphone and speech")
     args = parser.parse_args()
     # --help works without initializing tools or requiring an API key.
     def agent_factory(**kwargs):
         from agent import GoogleAgent
         return GoogleAgent(**kwargs)
 
+    async def start_chat():
+        from dotenv import load_dotenv
+        load_dotenv(override=True)
+        voice = None
+        if not args.text_only and (sys.stdin.isatty() or args.voice or args.speak):
+            from voice import VoiceConfig, VoiceError, VoiceSession
+            try:
+                voice = VoiceSession(VoiceConfig.from_env())
+                voice.listening_enabled = not args.speak
+                print("Voice enabled. Audio and spoken replies are sent to ElevenLabs.")
+            except VoiceError as error:
+                print(f"Voice unavailable: {error} Continuing in text-only mode.")
+        await chat(agent_factory, args.criteria,
+                   str(Path(args.audit_log).expanduser()) if args.audit_log else None,
+                   voice=voice)
+
     try:
-        asyncio.run(chat(agent_factory, args.criteria,
-                         str(Path(args.audit_log).expanduser()) if args.audit_log else None))
+        asyncio.run(start_chat())
     except KeyboardInterrupt:
         print("\nStopped.")
 

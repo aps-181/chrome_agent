@@ -5,6 +5,7 @@ A browser automation agent with human-in-the-loop approval for risky operations.
 ## Features
 
 - **Terminal Chat**: Describe a task, receive results, and ask follow-up questions in the same conversation
+- **Voice Conversation**: Hear a startup greeting, speak or type tasks, and hear replies through ElevenLabs
 - **Inline Approval Prompts**: Review the tool and exact arguments, then approve once or reject with a reason
 - **Autonomous Web Browsing**: Navigate websites and extract information using Playwright
 - **Web Search**: Query Google Flights and general web search via Serper API
@@ -44,8 +45,64 @@ Optional flags: `--criteria "Your definition of done"` sets task success criteri
 execution outcomes. Without that flag, events are kept in memory for the session.
 `--help` lists options without starting the agent or requiring an API key.
 
-The interface uses the existing dependencies; no UI framework is required.
+No UI framework is required; voice uses the ElevenLabs SDK and sounddevice.
 This is a terminal interface, not a graphical popup window.
+
+### Voice conversation with ElevenLabs
+
+Install the updated dependencies in your Python environment, for example:
+
+```bash
+uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+Set `ELEVENLABS_API_KEY` in your local dotenv configuration. Your key needs access
+to text-to-speech and realtime speech-to-text, with sufficient quota. Optional
+settings in [.env.example](.env.example) select the voice, speech models and
+silence threshold. The default voice is George; set `ELEVENLABS_VOICE_ID` to a
+voice available to your account to change it. Never commit or share your key.
+
+Start `.venv/bin/python app.py` (or `uv run app.py` using that environment).
+Voice is enabled automatically in an interactive terminal when configured:
+
+1. The app says **How can I help you?** before starting the browser.
+2. When **Listening...** appears, speak your task or type it and press Enter.
+3. A pause of about 1.5 seconds submits the completed transcript automatically.
+    The transcript is displayed; no recording command or confirmation is required.
+4. The agent runs the task, prints the answer and speaks its final reply.
+5. Listening resumes after playback finishes; follow-ups use the same history.
+
+The microphone is closed while the agent works, speaks or waits for approval.
+Approvals remain explicitly typed and one-time; speech cannot authorize a risky
+action. Evaluator feedback and approval details remain on screen, not in speech.
+This phase is turn-based: interrupting playback or speaking while the agent is
+working is not supported. Typed input wins if speech and text finish together.
+
+`--text-only` disables all audio, even with a key configured. `--speak` speaks
+the greeting and replies but accepts only typed input. `--voice` explicitly
+requests speech input and replies. Without these flags, piped/non-interactive
+input stays text-only. Existing `/help`, `/new` and `/exit` commands still work.
+
+**Audio setup:** Allow microphone access for the application running Python
+(VS Code or your terminal) under macOS **System Settings > Privacy & Security >
+Microphone**. Choose your input and output devices under **Sound**. Headphones
+help avoid feedback. sounddevice normally includes PortAudio on macOS; if the
+library is missing, install it with `brew install portaudio`. No FFmpeg or external
+audio player is needed: capture and playback use 16 kHz mono PCM audio.
+
+If voice setup fails, the app starts in text-only mode. A transcription or input
+device failure pauses the microphone but keeps pending typed input; a playback
+failure disables spoken replies without resetting the agent or history. Listening
+also stops after 60 seconds without a completed transcript to bound idle usage.
+Restart the app to re-enable a failed or timed-out voice channel.
+
+**Privacy and cost:** While listening, microphone audio (including silence) is
+streamed to ElevenLabs. The greeting and final reply text are also sent there.
+Audio is held in memory, never saved locally, and streams close after each turn
+or on exit. ElevenLabs retention policies still apply; this is not a guarantee of
+zero provider retention. Voice usage consumes ElevenLabs quota or credits,
+separately from the OpenRouter free-model limits. Do not speak secrets or enable
+spoken replies for sensitive output without reviewing the provider's policies.
 
 ### Fewer interruptions: approval policy
 
@@ -114,7 +171,11 @@ copying action IDs or starting another turn to approve a call.
 ### Tests
 
 Run `.venv/bin/python -m unittest discover -s tests -v`. Tests use fake agents and
-tools; no API credentials, browser, or network is required.
+tools, including mocked voice services and audio devices; no API credentials,
+browser, microphone or network is required. For a live voice smoke test, start the
+app with your own key, check the greeting, speak a task, type a follow-up, and
+verify that approval prompts accept only typed decisions. Check Ctrl+C cleanup
+and `/new` conversation reset as well.
 
 ## Architecture
 

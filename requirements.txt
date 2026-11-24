@@ -8,3 +8,6 @@ langchain-openai
 langchain-community
 langchain-mcp-adapters
 langgraph
+elevenlabs>=2.78,<3
+sounddevice>=0.5,<1
+httpx>=0.27,<1

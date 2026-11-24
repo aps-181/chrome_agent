@@ -38,6 +38,7 @@ class RiskClassifier:
 
     # Tools that are universally safe (read-only operations)
     SAFE_TOOLS = {
+        "google_serper",
         "google_serper_run",
         "wikipedia_query_run",
         "playwright_page_screenshot",

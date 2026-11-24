@@ -52,7 +52,7 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         decision = AsyncMock()
         handler = AsyncMock()
         await RiskyActionMiddleware(approval_handler=decision).awrap_tool_call(
-            tool_request("browser_snapshot"), handler)
+            tool_request("google_serper", query="weather in Bangalore"), handler)
         decision.assert_not_awaited()
         handler.assert_awaited_once()
 
@@ -113,7 +113,8 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         for name in ("browser_click", "playwright_browser_fill_form", "write_file",
                      "filesystem_move_file", "browser_evaluate", "unknown_tool"):
             self.assertTrue(RiskClassifier.is_risky(name, {}), name)
-        for name in ("browser_snapshot", "playwright_browser_take_screenshot",
+        for name in ("google_serper", "google_serper_run", "browser_snapshot",
+                 "playwright_browser_take_screenshot",
                      "read_text_file", "filesystem_list_directory", "write_todos"):
             self.assertFalse(RiskClassifier.is_risky(name, {}), name)
 
